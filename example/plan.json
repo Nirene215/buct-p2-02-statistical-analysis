@@ -1,0 +1,17 @@
+{
+  "case_id": "demo-length",
+  "source": {"path": "length.csv"},
+  "dictionary": "example/guide.md 第 1 节，合成试件长度。每行一件，length_mm 以 mm 计，NA 表示缺测。",
+  "design": "independent",
+  "design_basis": "合成示例设定，两种加工方法各用于一批不同的独立试件。假设各样本来自近似正态总体，仅演示均值差。",
+  "group": "method",
+  "levels": ["A", "B"],
+  "key": ["specimen"],
+  "duplicates": "drop_exact",
+  "duplicate_basis": "示例记录规则明确同一试件只测一次，重复导出完全相同的记录只计一次。",
+  "missing": ["", "NA"],
+  "dates": {"date": "%Y-%m-%d"},
+  "measures": [{"field": "length_mm", "unit": "mm", "bounds": [0, null], "method": "mean"}],
+  "alpha": 0.05,
+  "seed": 42
+}
