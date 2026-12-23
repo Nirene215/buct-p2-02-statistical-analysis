@@ -48,3 +48,7 @@ python -B "$S/scripts/check.py" --case /input/case.json --result /app/output/res
 ## 可选工具 · 双变量相关与一元线性回归
 
 仅当任务明确要求 Pearson、Spearman 相关或一元线性回归时，按[双变量分析](references/association.md)另建计划并运行 `scripts/association.py`。先确定 X、Y、单位与目标，使用同一行共同有效的观测。不能用它处理重复测量、多元模型或推断因果。仅需此项时可单独运行。输出文件为独立 JSON，按本次合同引用计算结果和来源。不因字段编码或显著性自动调用，不覆盖主分析文件。
+
+## 可选工具 · 独立两组的二元结局
+
+仅当任务明确要求比较两个独立组的二分类结局、比例、2×2 表、OR、RR 或风险差时，按[二元分析](references/binary.md)另建计划并运行 `scripts/binary.py`，将独立 JSON 按本次合同引用，不自动替代连续检验，不把二分类当连续量，也不把 OR 当作 RR 解读。

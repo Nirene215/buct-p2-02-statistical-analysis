@@ -1,8 +1,8 @@
-# 统计分析与结果解读 · v4
+# 统计分析与结果解读 · v5
 
-[Skill 入口](SKILL.md) · [作品说明](SUBMISSION.md) · [原始示例](example/guide.md) · [可选分析](references/association.md)
+[Skill 入口](SKILL.md) · [作品说明](SUBMISSION.md) · [连续结局示例](example/guide.md)
 
-本版保留连续结局工具的原有命令和结果格式。需要双变量相关与一元线性回归时，先按可选说明准备任务专用计划，使用单独的输出文件。普通分析无须读取或执行该工具。
+本版保留 v4 的连续分析命令、结果格式和[相关与一元回归](references/association.md)。新增[独立两组的二元分析](references/binary.md)，可从每个单位的分组和结局复算事件比例、风险差、风险比、优势比、区间与检验。两个可选工具只在任务明确要求时运行，各用独立计划与输出文件。
 
 在此目录中运行原始示例，使用尚未写入的输出目录。
 
