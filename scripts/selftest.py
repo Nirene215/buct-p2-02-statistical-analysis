@@ -11,6 +11,7 @@ from check import audit, contract
 from cohort import settings, prepare, endpoint
 from inference import analyze
 from run import run, adjust
+from corrections import adjust_p
 from source import compare_rows, load_source, SourceError
 
 
@@ -67,7 +68,7 @@ class Checks(unittest.TestCase):
 
     def test_methods(self):
         groups = {"a":[1,2,3],"b":[3,4,5],"c":[5,6,7]}
-        r = analyze(groups, method="equal_var", resamples=1000)
+        r = analyze(groups, method="equal_var", resamples=1000, pairwise=True)
         self.assertAlmostEqual(r["primary"]["statistic"], 12)
         self.assertEqual(r["primary"]["df"], [2,6])
         self.assertAlmostEqual(r["primary"]["effect"]["estimate"], .8)
@@ -117,6 +118,79 @@ class Checks(unittest.TestCase):
                 contract(case,output)
             output.write_text(json.dumps({"case_id":"local","value":1}))
             contract(case,output)
+
+    def test_classification(self):
+        from tables import analyze as analyze_table, verify
+        groups={"A":["yes"]*4+["no"]*2,"B":["no"]*6}
+        t=analyze_table(groups,kind="binary",levels=["yes","no"],event="yes",alpha=.05,
+                        seed=5,resamples=1000,pairwise=False,adjustment="holm")
+        verify(t,groups)
+        self.assertAlmostEqual(t["primary"]["p"],2*math.comb(6,4)/math.comb(12,4))
+        self.assertAlmostEqual(t["primary"]["effect"]["estimate"],4/6)
+        self.assertTrue(t["primary"]["effects"]["OR"]["unbounded_upper"])
+        groups={"A":list("abc"*12),"B":list("aabbbc"*6),"C":list("abcccc"*6)}
+        t=analyze_table(groups,kind="categorical",levels=list("abc"),event=None,alpha=.05,
+                        seed=5,resamples=1000,pairwise=True,adjustment="bh")
+        verify(t,groups)
+        self.assertEqual(t["primary"]["df"],4)
+        self.assertEqual(len(t["pairwise"]),3)
+        self.assertIsNotNone(t["primary"]["effect"]["ci"])
+
+    def test_models(self):
+        from models import analyze as model, verify
+        xs=list(range(15))
+        data={"x":xs,"y":[4+2*x+(-1)**x for x in xs]}
+        for kind,method in [("correlation","pearson"),("correlation","spearman"),("regression","ols")]:
+            obj=model(data,kind=kind,field="y",units={"x":"s","y":"g"},method=method,resamples=1000)
+            self.assertIsNotNone(obj["primary"])
+            verify(obj,data)
+            if method=="ols":
+                self.assertAlmostEqual(obj["coefficients"][1]["estimate"],2.)
+
+    def test_adjustment_and_wilcoxon(self):
+        self.assertEqual(adjust_p([.03,.01,.6],"bh"),[.045,.03,.6])
+        paired=analyze({"a":[2,4,6,8],"b":[1,2,3,4]},paired=True,method="wilcoxon")
+        self.assertAlmostEqual(paired["primary"]["p"],2/16)
+        tied=analyze({"a":[.4]*6+[.2],"b":[.3]*7},paired=True,method="wilcoxon")
+        self.assertEqual(tied["primary"]["statistic"],4)
+        self.assertAlmostEqual(tied["primary"]["p"],.125)
+        independent=analyze({"a":[1,2,3],"b":[4,5,6],"c":[7,8,9]},method="rank",resamples=1000)
+        self.assertEqual(independent["pairwise"],[])
+
+    def test_events(self):
+        import events
+        self.assertEqual(events._km(range(1,25),[1]*24,.05)["median"],12)
+        m=dict(kind="time_to_event",status_field="done",method="logrank",unit="d")
+        xs={"A":[1,2,3],"B":[1,3,4]}
+        aux={"A":{"done":[1,1,0]},"B":{"done":[0,1,1]}}
+        r=events.analyze(xs,aux,m,.05)
+        self.assertAlmostEqual(r["by_group"]["A"]["curve"][1]["survival"],1/3)
+        self.assertEqual(r["by_group"]["B"]["median"],3)
+        self.assertAlmostEqual(r["primary"]["statistic"],(1/2+1/2-1/3)**2/(1/4+1/4+2/9))
+        m=dict(kind="count",method="poisson",exposure="t",exposure_unit="d",unit="件")
+        r=events.analyze({"A":[1,3],"B":[1,1]}, {"A":{"t":[2,2]},"B":{"t":[2,2]}},m,.05)
+        self.assertAlmostEqual(r["primary"]["effect"]["estimate"],2)
+        self.assertAlmostEqual(r["primary"]["p"],44/64)
+
+    def test_safeguards(self):
+        from cohort import route
+        cfg=settings(dict(case_id="local",design="independent",group="g",subject_id="id",design_basis="demo",
+                          dictionary={"y":{"kind":"binary","event":"Y"}},source={"path":"demo.csv"},
+                          measures=[{"field":"y"}]))
+        rows=[dict(g="A",id="1",y="N"),dict(g="B",id="1",y="Y")]
+        records,q=prepare(rows,cfg)
+        self.assertTrue(q["hold"])
+        self.assertEqual(route(rows,records,cfg,cfg["measures"][0])["kind"],"binary")
+        binary_rows=[dict(g="A",id="1",y="1"),dict(g="B",id="2",y="0")]
+        rec2,_=prepare(binary_rows,cfg)
+        self.assertTrue(route(binary_rows,rec2,cfg,{"field":"y","unit":"1"})["unconfirmed"])
+        other=settings(dict(case_id="codes",source={"path":"demo.csv"},dictionary="demo",
+                            measures=[dict(field="y",unit="g")],missing=[-999]))
+        self.assertEqual(settings(other),other)
+        records,q=prepare([{"y":"-999.0"},{"y":"2"}],other)
+        self.assertEqual(endpoint([{"y":"-999.0"},{"y":"2"}],records,q,other,other["measures"][0])[0]["All"],[2.])
+        with self.assertRaises(ValueError):
+            settings(dict(cfg,measures=[{"field":"y","kind":"continuous"}]))
 
 
 if __name__ == "__main__":

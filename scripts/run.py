@@ -18,8 +18,9 @@ import warnings
 from source import load_source, SourceError, compare_rows, inspect_source
 from report import render, interpret
 from check import read
+from corrections import adjust_p
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 
 def dump(path, obj):
@@ -35,7 +36,7 @@ def table(path, rows, fields=None):
         w = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         for row in rows:
-            w.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, list) else v
+            w.writerow({k: json.dumps(v, ensure_ascii=False,allow_nan=False) if isinstance(v, (list,dict)) else v
                         for k, v in row.items()})
 
 
@@ -49,17 +50,72 @@ def versions():
     return env
 
 
-def adjust(results):
-    """Holm across planned primary endpoints. Reserve unresolved tests as non-rejections."""
-    if len(results) < 2:
+def adjust(results, method="holm"):
+    """Reserve unresolved tests as non-rejections in the prespecified family."""
+    family = [r for r in results if r.get("planned_test",True)]
+    if len(family)<2:
         return
-    mains = [(r.get("inference") or {}).get("primary") for r in results]
-    ordered = sorted([t for t in mains if t], key=lambda t: t["p"])
-    prev = 0.0
-    for i, t in enumerate(ordered):
-        prev = max(prev, min(1.0, (len(mains)-i)*t["p"]))
-        t["p_holm_endpoints"] = prev
-        t["family_size"] = len(mains)
+    mains = [(r.get("inference") or {}).get("primary") for r in family]
+    adjusted = adjust_p([t["p"] if t else 1. for t in mains],method)
+    for t,p in zip(mains,adjusted):
+        if t:
+            t.update(family_size=len(mains),p_adjusted_endpoints=p,endpoint_adjustment=method)
+            t[f"p_{method}_endpoints"] = p
+
+
+def variables(used, field, aux):
+    return {field:[r["value"] for r in used],
+            **{k:[r["aux"][k] for r in used] for k in aux}}
+
+
+def by_group(used, groups, aux):
+    return {g:{k:[r["aux"][k] for r in used if r["level"]==g] for k in aux} for g in groups}
+
+
+def infer(gs,used,d,cfg,m):
+    kind,method = m["kind"],m.get("method","auto")
+    common = {k:cfg[k] for k in ("alpha","seed","resamples")}
+    pairs = m.get("pairwise",cfg["pairwise"])
+    if kind=="continuous":
+        from inference import analyze
+        return analyze(gs,method=method,paired=bool(cfg["pair_id"]),pairwise=pairs,
+                       adjustment=cfg["adjustment"],sensitivity=m.get("sensitivity",cfg["sensitivity"]),**common)
+    if kind in ("binary","categorical"):
+        import tables
+        from cohort import label
+        return tables.analyze(gs,kind=kind,levels=d["categories"],event=label(m.get("event")) or None,
+                              benefit=m.get("benefit"),pairwise=pairs,adjustment=cfg["adjustment"],**common)
+    if kind in ("correlation","regression"):
+        import models
+        data = variables(used,d["field"],d["aux_fields"])
+        return models.analyze(data,kind=kind,field=d["field"],units={d["field"]:d["unit"],**m["predictors"]},
+                              method=method,**common)
+    import events
+    return events.analyze(gs,by_group(used,gs,d["aux_fields"]),m,cfg["alpha"])
+
+
+def draw_result(gs,used,d,cfg,m,target):
+    kind, inf = m["kind"], d["inference"] or {}
+    kwargs = dict(path=target,seed=cfg["seed"])
+    if kind in ("binary","categorical"):
+        import tables
+        if inf.get("primary"):
+            return tables.draw(inf,field=d["field"],**kwargs)
+        from plots import frequencies
+        return frequencies(d,**kwargs)
+    if kind in ("correlation","regression") and inf.get("primary"):
+        import models
+        return models.draw(inf, variables(used,d["field"],d["aux_fields"]),**kwargs)
+    if kind in ("count","time_to_event") and inf.get("by_group"):
+        import events
+        return events.draw(inf,field=d["field"],**kwargs)
+    if kind=="time_to_event":
+        return None
+    if m.get("chart")=="mean_ci":
+        from plots import means
+        return means(d,alpha=cfg["alpha"],**kwargs)
+    from plots import draw
+    return draw(gs,field=d["field"],unit=d["unit"] or "?",paired=bool(d["paired"]),**kwargs)
 
 
 def run(plan, out):
@@ -85,19 +141,21 @@ def run(plan, out):
     try:
         here = Path(__file__).resolve().parent
         (out / "scripts").mkdir()
-        for name in ("run.py", "check.py", "cohort.py", "source.py", "plots.py", "inference.py", "report.py"):
+        for name in ("run.py","check.py","cohort.py","source.py","plots.py","inference.py","report.py",
+                     "corrections.py","tables.py","models.py","events.py"):
             shutil.copyfile(here / name, out / "scripts" / name)
         if (here.parent / "requirements.txt").is_file():
             shutil.copyfile(here.parent / "requirements.txt", out / "requirements.txt")
         original = read(plan)
         res["case_id"] = original.get("case_id")
         dump(out / "plan.json", original)
-        from cohort import settings, prepare, endpoint
-        from inference import analyze
+        from cohort import settings, prepare, endpoint, route
         cfg = settings(deepcopy(original))
         dump(out / "rules.json", cfg)
         save("reading_source")
         rows, res["source"] = load_source(cfg["source"], plan.parent, out)
+        if not rows:
+            raise ValueError("原表或查询返回零条记录，保留来源与字段，不进行推断。")
         replay = deepcopy(cfg)
         replay["source"]["path"] = res["source"]["snapshot"]
         check = cfg["crosscheck"]
@@ -119,6 +177,9 @@ def run(plan, out):
         save("building_cohorts")
         records, q = prepare(rows, cfg)
         res["quality"] = q
+        res["field_audit"] = {k:{"observed_types":data,"global_missing":q["global_missing"][k],
+             "dictionary":cfg["dictionary"].get(k) if isinstance(cfg["dictionary"],dict) else cfg["dictionary"]}
+             for k,data in res["source"]["types"].items()}
         table(out / "records.csv", records)
         if check is not None and not res["crosscheck"]["match"]:
             q["hold"].append("来源核对未通过，未拼接或替换主源。核实投影、精度、版本与缺失码后重跑。")
@@ -128,14 +189,16 @@ def run(plan, out):
         audit, clean, summaries = [], [], []
         for index, m in enumerate(cfg["measures"], 1):
             try:
+                m = route(rows,records,cfg,m)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     gs, entries, used, d = endpoint(rows, records, q, cfg, m)
+                    d["planned_test"] = cfg["design"]!="describe" and (
+                        m["kind"]!="time_to_event" or m.get("method")=="logrank")
+                    d["inference"] = None
+                    if (cfg["design"]!="describe" or m.get("method")=="km") and not d["hold"]:
+                        d["inference"] = infer(gs,used,d,cfg,m)
                     d["warnings"].extend(str(w.message) for w in caught)
-                d["inference"] = None
-                if cfg["design"] != "describe" and not d["hold"]:
-                    d["inference"] = analyze(gs, method=m.get("method", "auto"), paired=bool(cfg["pair_id"]),
-                                             alpha=cfg["alpha"], seed=cfg["seed"], resamples=cfg["resamples"])
                 d["status"] = "partial" if d["hold"] or (
                     d["inference"] and d["inference"]["status"] != "ok") else "ok"
                 json.dumps(d, allow_nan=False)
@@ -145,33 +208,34 @@ def run(plan, out):
                     summaries.append(dict(field=d["field"], unit=d["unit"], level=g, **s))
                 if cfg["plot"] and d["n_used"]:
                     try:
-                        from plots import draw
                         target = out / f"distribution_{index:02d}.png"
-                        d["warnings"].extend(draw(gs, field=m["field"], unit=d["unit"] or "?",
-                                                  paired=bool(cfg["pair_id"]), path=target, seed=cfg["seed"]))
-                        d["figure"] = target.name
+                        notes = draw_result(gs,used,d,cfg,m,target)
+                        if notes is not None:
+                            d["warnings"].extend(notes)
+                            d["figure"] = target.name
+                            d["figure_n"] = {g:len(v) for g,v in gs.items()}
                     except Exception as err:
                         d["warnings"].append(f"绘图失败 {err}")
                         d["status"] = "partial"
                         log(traceback.format_exc())
             except Exception as err:
                 log(traceback.format_exc())
-                d = {"field": m["field"], "error": str(err), "status": "failed"}
+                d = {"field":m["field"],"error":str(err),"status":"partial" if isinstance(err,ValueError) else "failed"}
             res["measures"].append(d)
             save(f"measure_{index}_{d['status']}")
         if audit:
             table(out / "audit.csv", audit)
-            table(out / "clean.csv", clean, ["row", "level", "pair", "field", "raw", "value", "unit", "flags"])
-            table(out / "summary.csv", summaries, ["field", "unit", "level", "n", "mean", "sd", "se",
+            table(out / "clean.csv", clean, ["row","level","pair","field","raw","value","unit","flags","aux_raw","aux"])
+            table(out / "summary.csv", summaries, ["field", "unit", "level", "n", "counts","mean", "sd", "se",
                   "median", "q1", "q3", "iqr", "mad", "minimum", "maximum", "span", "skew", "excess_kurtosis", "mean_t_ci"])
-        adjust(res["measures"])
+        adjust(res["measures"],cfg["adjustment"])
         for d, m in zip(res["measures"], cfg["measures"]):
             if "error" not in d:
                 d["interpretation"] = interpret(d, cfg, m)
         statuses = {d["status"] for d in res["measures"]}
         res["status"] = "ok" if statuses == {"ok"} else "failed" if statuses == {"failed"} else "partial"
         save("reporting")
-        render(res, cfg, out)
+        render(read(out/"analysis.json"), cfg, out)
         res["stage"] = "finished"
     except Exception as err:
         log(traceback.format_exc())
@@ -185,7 +249,8 @@ def run(plan, out):
         else:
             res["failure_kind"] = "failed"
         res["issues"].append(f"{type(err).__name__} {err}")
-        res["status"] = "partial" if res["measures"] else "failed"
+        res["status"] = "partial" if res["measures"] or (res.get("source",{}).get("status")=="ok"
+                        and res["failure_kind"]=="ambiguous") else "failed"
     res["elapsed_seconds"] = round(time.monotonic() - start, 4)
     save(res["stage"])
     log(f"status={res['status']} elapsed={res['elapsed_seconds']}")

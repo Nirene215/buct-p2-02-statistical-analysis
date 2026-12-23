@@ -74,7 +74,7 @@ def _delimited(stream, spec, ev, inspect):
                 rows.append(dict(zip(fields, record)))
     except csv.Error as exc:
         raise ValueError(f"CSV 解析至行 {reader.line_num} 失败，{exc}") from exc
-    ev["columns"] = _columns(fields)
+    ev["columns"] = _columns(fields) if fields is not None else []
     return rows
 
 
@@ -89,8 +89,11 @@ def _objects(stream, ev):
         rows = json.load(stream, object_pairs_hook=unique)
     else:
         rows = [json.loads(line, object_pairs_hook=unique) for line in stream if line.strip()]
-    if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
-        raise ValueError("需要非空记录对象数组或每行一个记录对象")
+    if rows==[]:
+        ev["columns"]=[]
+        return []
+    if not isinstance(rows, list) or not isinstance(rows[0], dict):
+        raise ValueError("需要记录对象数组或每行一个记录对象")
     ev["columns"] = _columns(list(rows[0]))
     for i, row in enumerate(rows, 1):
         if not isinstance(row, dict) or row.keys() != rows[0].keys():

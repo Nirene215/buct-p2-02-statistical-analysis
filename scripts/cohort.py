@@ -42,7 +42,8 @@ def settings(plan):
     cfg = dict(design="describe", group=None, levels=[], pair_id=None, key=[],
                duplicates="review", duplicate_basis="", missing=[""], dates={},
                dictionary="", design_basis="", seed=42, resamples=4000, alpha=0.05,
-               missing_limit=0.30, plot=True, crosscheck=None)
+               missing_limit=0.30, plot=True, crosscheck=None, adjustment="holm", pairwise=False,
+               sensitivity=True, subject_id=None)
     extra = set(plan) - set(cfg) - {"case_id", "source", "measures"}
     require(not extra, f"未知配置字段 {sorted(extra)}")
     cfg.update(plan)
@@ -52,9 +53,17 @@ def settings(plan):
         cross = cfg["crosscheck"]
         require(isinstance(cross, dict) and "source" in cross and set(cross) <= {"source", "mapping", "numeric"},
                 "crosscheck 须含 source，可另指定 mapping 和 numeric")
-    require(cfg["design"] in ("describe", "independent", "paired"), "design 应为 describe / independent / paired")
-    require(cfg["design"] == "describe" or cfg["group"], "比较任务需指定 group")
-    require(bool(cfg["pair_id"]) == (cfg["design"] == "paired"), "仅配对分析指定 pair_id，且必须提供")
+    if "design" not in plan and cfg["pair_id"]:
+        cfg["design"] = "paired"
+    if "design" not in plan and any(m.get("predictors") for m in cfg.get("measures", [])):
+        cfg["design"] = "association"
+    require(cfg["design"] in ("describe", "independent", "paired", "repeated", "association"), "未知研究设计")
+    require(cfg["design"] in ("describe","association") or cfg["group"], "组间比较需指定 group")
+    require(cfg["design"] != "association" or not cfg["group"], "关联模型需单独计划，不能隐式合并各组")
+    require(not cfg["pair_id"] or cfg["design"] in ("paired","repeated"), "不能将同一对象的配对观测当独立组")
+    require(cfg["adjustment"] in ("holm","bh"), "adjustment 只接受 holm 或 bh")
+    require(isinstance(cfg["pairwise"],bool) or cfg["pairwise"]=="dunn", "pairwise 需为布尔值或 dunn")
+    require(isinstance(cfg["sensitivity"],bool), "sensitivity 需为布尔值")
     require(not cfg["group"] or cfg["group"] != cfg["pair_id"], "配对标识与组别不可相同")
     for name in ("key", "levels", "missing", "measures"):
         require(isinstance(cfg.get(name), list), f"{name} 必须为数组")
@@ -64,7 +73,8 @@ def settings(plan):
     require(0 < cfg["alpha"] < 1 and 0 <= cfg["missing_limit"] <= 1, "alpha 或 missing_limit 越界")
     require(isinstance(cfg["seed"], int) and 0 <= cfg["seed"] < 2**32, "seed 应为无符号 32 位整数")
     require(isinstance(cfg["resamples"], int) and cfg["resamples"] >= 1000, "resamples 至少 1000")
-    cfg["missing"] = sorted({"", *(label(x) for x in cfg["missing"])})
+    numbers = [x for x in cfg["missing"] if type(x) in (float,int)]
+    cfg["missing"] = sorted({"", *(label(x) for x in cfg["missing"])}) + numbers
     cfg["levels"] = [label(x) for x in cfg["levels"]]
     require(len(set(cfg["levels"])) == len(cfg["levels"]) and not set(cfg["levels"]) & set(cfg["missing"]),
             "levels 有重复或含缺失标记")
@@ -72,14 +82,46 @@ def settings(plan):
     require(cfg["measures"], "measures 不可为空")
     fields = set()
     for m in cfg["measures"]:
-        allowed = {"field", "unit", "scale", "bounds", "missing", "method", "important_difference", "basis"}
+        allowed = {"field", "unit", "scale", "bounds", "missing", "method", "important_difference", "basis",
+                   "kind","event","categories","predictors","aux_missing","status_field","exposure","exposure_unit",
+                   "benefit","pairwise","sensitivity","chart"}
         require(isinstance(m, dict) and m.get("field"), "measures 每项需提供 field")
         require(set(m) <= allowed, f"指标配置含未知键 {sorted(set(m)-allowed)}")
         f = m["field"]
-        require(f not in fields and f not in (cfg["group"], cfg["pair_id"]), f"指标重复或角色冲突 {f}")
+        if isinstance(cfg["dictionary"], dict):
+            entry = cfg["dictionary"].get(f)
+            if isinstance(entry, dict):
+                for k in ("unit","kind","event","categories","missing","status_field","exposure","exposure_unit"):
+                    if k in entry:
+                        if k=="kind" and entry[k]=="continuous" and m.get("predictors"):
+                            require(m.get(k,"auto") in ("auto","regression","correlation","continuous"),"连续结局与模型类型不符")
+                            continue
+                        require(k not in m or m[k]==entry[k], f"{f} 字典和指标配置的 {k} 冲突")
+                        m[k] = entry[k]
+        require(f not in fields and f not in (cfg["group"],cfg["pair_id"],cfg["subject_id"]), f"指标重复或角色冲突 {f}")
         fields.add(f)
         require(isinstance(m.get("missing", []), list), "指标 missing 须为数组")
-        require(m.get("method", "auto") in ("mean", "rank", "equal_var", "auto"), "未知检验方法")
+        require(m.get("method", "auto") in ("mean","rank","equal_var","auto","wilcoxon","pearson",
+                "spearman","ols","km","logrank","poisson"), "未知检验方法")
+        require(isinstance(m.get("categories",[]),list), "categories 应为有序数组")
+        require(isinstance(m.get("predictors",{}),dict), "predictors 应为列名到单位的映射")
+        require(isinstance(m.get("aux_missing",{}),dict), "aux_missing 应为列名到缺失码数组的映射")
+        if isinstance(cfg["dictionary"],dict):
+            for col,unit in m.get("predictors",{}).items():
+                entry=cfg["dictionary"].get(col,{})
+                if isinstance(entry,dict):
+                    require("unit" not in entry or unit==entry["unit"],f"{col} 的字典和预测变量单位冲突")
+        for col in [*m.get("predictors",{}), m.get("exposure"), m.get("status_field")]:
+            entry=cfg["dictionary"].get(col,{}) if isinstance(cfg["dictionary"],dict) and col else {}
+            if isinstance(entry,dict) and "missing" in entry:
+                codes = m.setdefault("aux_missing",{}).setdefault(col,entry["missing"])
+                require(codes==entry["missing"],f"{col} 的缺失码与字典冲突")
+            if col and col==m.get("exposure") and isinstance(entry,dict) and entry.get("unit"):
+                require(m.setdefault("exposure_unit",entry["unit"])==entry["unit"],f"{col} 的暴露单位与字典冲突")
+        require(isinstance(m.get("pairwise",False),bool) or m["pairwise"]=="dunn", "未知组对配置")
+        require(m.get("chart","distribution") in ("distribution","mean_ci"),"未知图形")
+        require(isinstance(m.get("sensitivity",True),bool),"sensitivity 需为布尔值")
+        require(m.get("benefit") in ("higher","lower",None),"benefit 需为 higher 或 lower")
         require((finite(m.get("scale", 1)) or 0) > 0, "scale 须为正数")
         require(isinstance(m.get("bounds", []), list), "bounds 须为二元数组")
         lo, hi = m.get("bounds", [None, None])
@@ -95,15 +137,13 @@ def prepare(rows, cfg):
     cols = list(rows[0])
     group, pair = cfg["group"], cfg["pair_id"]
     key = cfg["key"] or ([pair, group] if pair else [])
-    missing_cols = set(key + [group, pair] + list(cfg["dates"])) - {None} - set(cols)
+    missing_cols = set(key + [group, pair, cfg["subject_id"]] + list(cfg["dates"])) - {None} - set(cols)
     require(not missing_cols, f"缺少结构字段 {sorted(missing_cols)}")
     missing = set(cfg["missing"])
     levels = list(cfg["levels"])
     if not levels:
         levels = list(dict.fromkeys(label(r[group]) for r in rows if label(r[group]) not in missing)) if group else ["All"]
     require(levels, "没有有效分组")
-    if pair:
-        require(len(levels) == 2, "配对模式需两个条件，三次及以上测量须专用模型")
     records, exact, keys = [], {}, defaultdict(list)
     date_errors = Counter()
     for i, row in enumerate(rows, 1):
@@ -143,6 +183,12 @@ def prepare(rows, cfg):
                 rec["exclude"].append("unresolved_key")
     counts = Counter(e for rec in records for e in rec["exclude"])
     warnings, hold = [], []
+    if cfg["design"] == "repeated" or cfg["design"]=="paired" and (len(levels)!=2 or not pair):
+        hold.append("重复测量或缺少两个条件的配对键，仅作分层描述。需核实对象、时点和相关结构，未拟合混合模型。")
+    if cfg["subject_id"] and cfg["design"] in ("independent","association"):
+        ids = [label(r[cfg["subject_id"]]) for r,s in zip(rows,records) if not s["exclude"]]
+        if len(set(ids))!=len(ids) or any(v in missing for v in ids):
+            hold.append("对象标识重复或缺失，不能确认独立性。核对是否重复测量或聚类。")
     if counts["unresolved_key"]:
         hold.append("唯一键下仍有多条记录，已隔离冲突集合。需复核键定义、技术重复与聚类结构。")
     if counts["missing_key"]:
@@ -157,7 +203,7 @@ def prepare(rows, cfg):
             hold.append("检测到整行相同的记录，尚不能判定是否独立。需核查后指明 keep 或 drop_exact。")
         elif not label(cfg["duplicate_basis"]):
             hold.append("重复记录的处理缺少依据，请填写 duplicate_basis。")
-    if not label(cfg["dictionary"]):
+    if not cfg["dictionary"] or not label(cfg["dictionary"]):
         hold.append("缺少数据字典或字段语义的证据定位。")
     if cfg["design"] != "describe" and not label(cfg["design_basis"]):
         hold.append("独立性或配对依据不明，需从采样记录确认。")
@@ -202,27 +248,94 @@ def outside(x, bounds):
     return bounds is not None and not (bounds[0] <= x <= bounds[1])
 
 
+def route(rows, records, cfg, m):
+    """Return an analysis plan. Never infer exposure, event direction or pairing from row order."""
+    m = dict(m)
+    f, method = m["field"], m.get("method","auto")
+    require(f in rows[0], f"缺少指标 {f}")
+    kind = m.get("kind","auto").lower().replace("-","_")
+    if kind=="continuous" and m.get("predictors"):
+        kind="auto"
+    reason = "按计划或结构化字典指定的指标类型"
+    if kind in ("paired","repeated"):
+        require(cfg["design"] in ("paired","repeated"), "配对/重复测量须声明设计与对象标识")
+        kind = "continuous"
+    if kind=="auto":
+        reason = "按列角色与指定方法识别"
+        if m.get("status_field") or method in ("km","logrank"):
+            kind = "time_to_event"
+        elif m.get("exposure") or method=="poisson":
+            kind = "count"
+        elif m.get("predictors") or method in ("pearson","spearman","ols"):
+            kind = "regression" if method=="ols" or len(m.get("predictors",{}))>1 else "correlation"
+        elif m.get("event") is not None or m.get("categories"):
+            kind = "binary" if m.get("event") is not None or len(m["categories"])==2 else "categorical"
+        elif method in ("rank","mean","equal_var","wilcoxon"):
+            kind = "continuous"
+        else:
+            skip = set(cfg["missing"]) | {label(x) for x in m.get("missing", [])}
+            observed = {label(r[f]) for r,c in zip(rows,records) if not c["exclude"] and label(r[f]) not in skip}
+            if observed and ((len(observed)>1 and {finite(v) for v in observed}=={0,1}) or all(finite(x) is None for x in observed)):
+                kind = "binary" if len(observed)==2 else "categorical"
+                reason = "仅按取值推测类别，需核对字典"
+                m["unconfirmed"] = True
+            else:
+                kind = "continuous"
+                reason = "有数值与单位，按连续量分析" if m.get("unit") else "未指定类型，按原尺度尝试数值描述"
+    valid = {"continuous":("auto","mean","rank","equal_var","wilcoxon"), "count":("auto","poisson"),
+             "time_to_event":("auto","km","logrank"), "binary":("auto",), "categorical":("auto",),
+             "correlation":("auto","pearson","spearman"), "regression":("auto","ols")}
+    require(kind in valid and method in valid[kind],f"方法 {method} 与类型 {kind} 不相容")
+    require(not (m.get("categories") or m.get("event") is not None) or kind in ("binary","categorical"),"类别或事件定义与模型不符")
+    require(not m.get("benefit") or kind=="binary","获益方向只适用于二分类目标")
+    require(not m.get("predictors") or kind in ("regression","correlation"), "预测变量角色不适用")
+    require(not m.get("status_field") or kind=="time_to_event","删失标识只能用于时间事件")
+    require(not m.get("exposure") or kind=="count","暴露量只用于计数")
+    if kind in ("binary","categorical"):
+        require(not any(k in m for k in ("bounds","scale","important_difference")), "分类变量不能按连续尺度变换")
+        m["unit"] = m.get("unit") or "类别"
+    if kind=="count":
+        m["unit"] = m.get("unit") or "次"
+        require(float(m.get("scale",1))==1,"计数必须使用原始整数")
+    m.update(kind=kind, routing_reason=reason)
+    return m
+
+
 def endpoint(rows, records, quality, cfg, m):
     f, unit = m["field"], label(m.get("unit"))
     require(f in rows[0], f"指标不存在 {f}")
     codes = m.get("missing", [])
     nulls = set(cfg["missing"]) | {label(v) for v in codes}
     # Numeric JSON codes match equivalent textual forms. Literal text stays exact.
-    numeric_codes = {Decimal(str(v)) for v in codes if type(v) in (float, int)}
+    numeric_codes = {Decimal(str(v)) for v in codes+cfg["missing"] if type(v) in (float, int)}
     if any(type(r[f]) in (int, float) for r in rows):
-        native_codes = {Decimal(v) for v in nulls if finite(v) is not None}
+        native_codes = {Decimal(str(v)) for v in nulls if finite(v) is not None}
     else:
         native_codes = set()
     unknown = unit.lower() in {"", "未知", "不明", "unknown", "?", "na", "n/a", "待确认"}
     require(not unknown or float(m.get("scale", 1)) == 1, "单位不明，不能应用倍率")
     lo, hi = m.get("bounds", [None, None])
     levels = quality["levels"]
-    pair = cfg["pair_id"]
+    kind = m.get("kind","continuous")
+    discrete = kind in ("binary","categorical")
+    pair = cfg["pair_id"] if len(levels)==2 and cfg["design"]=="paired" else None
+    categories = [label(x) for x in m.get("categories",[])]
+    require(len(set(categories))==len(categories) and not set(categories)&nulls,"类别重复或与缺失码冲突")
+    aux = list(m.get("predictors",{})) + [m[k] for k in ("status_field","exposure") if m.get(k)]
+    require(len(set(aux))==len(aux) and not set(aux)&{f,cfg["pair_id"],cfg["group"],cfg["subject_id"]},"辅助字段角色冲突")
+    require(not set(aux)-rows[0].keys(),f"缺少辅助列 {sorted(set(aux)-rows[0].keys())}")
+    require(set(m.get("aux_missing",{}))<=set(aux),"aux_missing 包含未知辅助字段")
+    aux_codes = {}
+    for col in aux:
+        codes = m.get("aux_missing",{}).get(col,[])
+        tokens = set(cfg["missing"]) | {label(v) for v in codes}
+        aux_codes[col] = tokens,{Decimal(str(v)) for v in tokens if finite(v) is not None}
     log = []
     per_level = {g: [] for g in levels}
     for raw, common in zip(rows, records):
         rec = {**common, "flags": list(common["flags"]), "exclude": list(common["exclude"]),
-               "field": f, "raw": raw[f], "value": None, "unit": unit}
+               "field": f, "raw": raw[f], "value": None, "unit": unit,
+               "aux_raw": {k:raw[k] for k in aux}, "aux": {}}
         log.append(rec)
         if not common["exclude"]:
             per_level[rec["level"]].append(rec)
@@ -230,15 +343,63 @@ def endpoint(rows, records, quality, cfg, m):
         match_codes = native_codes if type(raw[f]) in (int, float) else numeric_codes
         if missing_value(raw[f], nulls, match_codes):
             rec["exclude"].append("missing")
+        elif discrete:
+            rec["value"] = label(raw[f])
+            if categories and rec["value"] not in categories:
+                rec["exclude"].append("unknown_category")
         elif x is None or not math.isfinite(x * float(m.get("scale", 1))):
             rec["exclude"].append("invalid_numeric")
         else:
             x *= float(m.get("scale", 1))
             rec["value"] = x
-            if (lo is not None and x < float(lo)) or (hi is not None and x > float(hi)):
+            if ((lo is not None and x < float(lo)) or (hi is not None and x > float(hi)) or
+                    kind=="count" and (x<0 or not x.is_integer()) or kind=="time_to_event" and x<0):
                 rec["exclude"].append("outside_bounds")
+        for col in aux:
+            value = finite(raw[col])
+            if missing_value(raw[col], *aux_codes[col]):
+                rec["flags"].append("missing:"+col)
+                code = "missing"
+            elif (value is None or col==m.get("status_field") and value not in (0,1)
+                  or col==m.get("exposure") and value<=0):
+                rec["flags"].append("invalid:"+col)
+                code = "invalid_numeric"
+            else:
+                rec["aux"][col] = value
+                continue
+            if not rec["exclude"]:
+                rec["exclude"].append(code)
 
     hold, warnings = list(quality["hold"]), []
+    if m.get("unconfirmed"):
+        hold.append("类别仅按数据推测，请用字段字典确认 kind 和事件方向。")
+    if isinstance(cfg["dictionary"],dict) and f not in cfg["dictionary"]:
+        hold.append("结构化字典缺少当前字段。")
+    if discrete and any("unknown_category" in r["exclude"] for r in log):
+        hold.append("发现未声明的类别，核对类别编码后再推断。")
+    if kind!="continuous" and cfg["design"] in ("paired","repeated"):
+        hold.append("仅连续结局支持内置配对推断。分类配对须核对不一致对，不能使用独立列联表。")
+    if kind in ("regression","correlation"):
+        if isinstance(cfg["dictionary"],dict):
+            for k in aux:
+                info = cfg["dictionary"].get(k,{})
+                if isinstance(info,dict) and info.get("kind") in ("categorical","id","date"):
+                    hold.append(f"{k} 是分类、标识或日期字段。须先明确编码及参照水平。")
+        if cfg["design"]!="association" or not aux or (kind=="correlation" and len(aux)!=1):
+            hold.append("关联分析须用 association 设计，并提供预测变量。相关分析只支持一个 X。")
+        if any(label(u).lower() in ("","?","未知","unknown","待确认","不明","na","n/a") for u in m.get("predictors",{}).values()):
+            hold.append("预测变量单位待确认。")
+    elif cfg["design"]=="association":
+        hold.append("association 仅适用于回归或相关任务。")
+    if kind=="binary" and not label(m.get("event")) and cfg["design"]!="describe":
+        hold.append("二分类比较需明确事件值，不能根据编码推测方向。")
+    if kind=="count" and cfg["design"]!="describe" and (m.get("method")!="poisson" or
+            not m.get("exposure") or not label(m.get("exposure_unit"))):
+        hold.append("计数推断需明确要求 poisson，并提供正暴露量和时间或人时单位。")
+    if kind=="time_to_event" and (m.get("method") not in ("km","logrank") or not m.get("status_field")):
+        hold.append("仅在明确指定 km 或 logrank、时间单位和事件列后估计生存曲线。")
+    if cfg["design"]=="describe" and m.get("method") not in (None,"auto","km"):
+        hold.append("describe 仅作描述，指定的推断方法需要明确研究设计。")
     if unknown:
         hold.append(f"{f} 单位未确认，仅展示原尺度的暂定描述。无量纲也应显式说明。")
     flow = {}
@@ -246,7 +407,7 @@ def endpoint(rows, records, quality, cfg, m):
     for g, rr in per_level.items():
         valid[g] = [r for r in rr if not r["exclude"]]
         flow[g] = dict(eligible=len(rr), missing=sum("missing" in r["exclude"] for r in rr),
-                       invalid=sum("invalid_numeric" in r["exclude"] for r in rr),
+                       invalid=sum(bool({"invalid_numeric","unknown_category"} & set(r["exclude"])) for r in rr),
                        outside_bounds=sum("outside_bounds" in r["exclude"] for r in rr),
                        valid_before_matching=len(valid[g]))
     if pair:
@@ -260,7 +421,7 @@ def endpoint(rows, records, quality, cfg, m):
             valid[g] = [rr[k] for k in complete]
     limits = {}
     for g, rr in valid.items():
-        limits[g] = fence([r["value"] for r in rr])
+        limits[g] = None if discrete or kind=="time_to_event" else fence([r["value"] for r in rr])
         for r in rr:
             if outside(r["value"], limits[g]):
                 r["flags"].append("iqr")
@@ -277,7 +438,7 @@ def endpoint(rows, records, quality, cfg, m):
             warnings.append(f"{g} 仅分析可用观测，缺失机制未由数据证明。")
     groups = {g: [r["value"] for r in rr] for g, rr in valid.items()}
     paired_details = {}
-    if pair:
+    if pair and not discrete:
         differences = [x-y for x, y in zip(groups[a], groups[b])]
         lim = fence(differences)
         for x, y, diff in zip(valid[a], valid[b], differences):
@@ -301,8 +462,14 @@ def endpoint(rows, records, quality, cfg, m):
     if (n_used != sum(not r["exclude"] for r in log)
             or n_used + losses + quality["excluded_by_structure"] != len(rows)):
         raise ArithmeticError("分析行数不守恒")
-    detail = dict(field=f, unit=unit or None, flow=flow,
-                  summary={g: describe(v, cfg["alpha"]) for g, v in groups.items()},
+    if discrete:
+        categories = categories or list(dict.fromkeys(r["value"] for r in clean))
+        if kind=="binary" and cfg["design"]!="describe" and (len(categories)!=2 or label(m.get("event")) not in categories):
+            hold.append("二元类别或事件水平不明确，不能生成 2×2 表。")
+    summary = {g: ({"n":len(v),"counts":dict(Counter(v))} if discrete else
+                    {"n":len(v)} if kind=="time_to_event" else describe(v,cfg["alpha"])) for g,v in groups.items()}
+    detail = dict(field=f, unit=unit or None, flow=flow, kind=kind, categories=categories,
+                  routing_reason=m.get("routing_reason"), aux_fields=aux, summary=summary,
                   paired=paired_details, iqr_fences=limits, sensitivity=sensitivity,
                   n_used=n_used, n_excluded=len(log)-n_used, warnings=warnings, hold=hold)
     return groups, log, clean, detail
