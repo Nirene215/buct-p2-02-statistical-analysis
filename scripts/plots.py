@@ -11,61 +11,6 @@ from matplotlib.patches import Rectangle
 INK, TEAL, ACCENT, GRID = "#17354b", "#007971", "#b74616", "#dce5e9"
 
 
-def _summary_chart(d, path, seed, alpha=None):
-    notes=[]
-    field=d["field"]
-    groups=list(d["summary"])
-    cats=d["categories"] if alpha is None else []
-    if len(groups)>40 or len(cats)>30:
-        raise ValueError("分组或类别过多，请核对语义并分面作图。")
-    fields={"Measure":field,"Unit":d["unit"] or "?"}
-    fields.update({f"G{i}":g for i,g in enumerate(groups,1)})
-    fields.update({f"C{i}":c for i,c in enumerate(cats,1)})
-    font,(name,unit,*labels)=_labels(fields,notes)
-    with mpl.rc_context({"font.family":font,"text.parse_math":False,"svg.hashsalt":str(seed),"axes.unicode_minus":False}):
-        fig=Figure(figsize=(10,max(4,.6*len(groups)+1.6)),constrained_layout=True)
-        ax=fig.subplots()
-        ax.spines[["top","right"]].set_visible(False)
-        ax.set_axisbelow(True)
-        ax.grid(axis="x",color=GRID)
-        rows=list(d["summary"].values())
-        if alpha is not None:
-            for i,row in enumerate(rows):
-                if not row["n"]:
-                    continue
-                ax.barh(i,row["mean"],height=.5,color=TEAL,alpha=.65)
-                if row["mean_t_ci"]:
-                    low,high=row["mean_t_ci"]
-                    ax.hlines(i,low,high,color=INK,lw=2)
-                    ax.vlines([low,high],i-.075,i+.075,color=INK)
-                else:
-                    notes.append(f"{groups[i]} 无可估均值区间，仅绘均值。")
-            ax.axvline(0,color=INK,lw=.8)
-            ax.set_xlabel(f"{name} [{unit}]")
-            ax.set_title(f"Group means  |  Whiskers: {(1-alpha)*100:g}% marginal t intervals")
-        else:
-            left=np.zeros(len(groups))
-            for c,title in zip(cats,labels[len(groups):]):
-                v=np.array([row["counts"].get(c,0) for row in rows])
-                ax.barh(range(len(groups)),v,left=left,label=title,height=.55)
-                left+=v
-            ax.legend(loc="center left",bbox_to_anchor=(1,0.5))
-            ax.set(xlabel="Number of observations",title=name)
-        ax.set_yticks(range(len(groups)),[f"{g} (n={s['n']})" for g,s in zip(labels,rows)])
-        ax.invert_yaxis()
-        fig.savefig(path,dpi=180)
-        fig.savefig(path.with_suffix(".svg"),metadata={"Date":None})
-    return notes
-
-
-def means(d, *, path, seed, alpha):
-    return _summary_chart(d,path,seed,alpha)
-
-
-def frequencies(d, *, path, seed):
-    return _summary_chart(d,path,seed)
-
-
 def _labels(fields, notes):
     """Prefer a local font that actually contains the requested glyphs."""
     needed = {ord(c) for s in fields.values() for c in s if not c.isspace()}
